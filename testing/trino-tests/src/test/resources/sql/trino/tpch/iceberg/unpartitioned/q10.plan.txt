@@ -1,0 +1,24 @@
+local exchange (GATHER, SINGLE, [])
+    remote exchange (GATHER, SINGLE, [])
+        local exchange (GATHER, SINGLE, [])
+            local exchange (REPARTITION, ROUND_ROBIN, [])
+                final aggregation over (custkey_4, name, acctbal, phone, name_9, address, comment_5)
+                    local exchange (GATHER, SINGLE, [])
+                        partial aggregation over (custkey_4, name, acctbal, phone, name_9, address, comment_5)
+                            join (INNER, REPLICATED):
+                                join (INNER, PARTITIONED):
+                                    remote exchange (REPARTITION, HASH, [custkey_4])
+                                        dynamic filter (nationkey::EQUAL, custkey_4::EQUAL)
+                                            scan customer
+                                    local exchange (GATHER, SINGLE, [])
+                                        remote exchange (REPARTITION, HASH, [custkey])
+                                            join (INNER, PARTITIONED):
+                                                remote exchange (REPARTITION, HASH, [orderkey])
+                                                    dynamic filter (orderkey::EQUAL)
+                                                        scan lineitem
+                                                local exchange (GATHER, SINGLE, [])
+                                                    remote exchange (REPARTITION, HASH, [orderkey_0])
+                                                        scan orders
+                                local exchange (GATHER, SINGLE, [])
+                                    remote exchange (REPLICATE, BROADCAST, [])
+                                        scan nation

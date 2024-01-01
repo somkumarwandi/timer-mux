@@ -1,0 +1,40 @@
+local exchange (GATHER, SINGLE, [])
+    remote exchange (GATHER, SINGLE, [])
+        local exchange (GATHER, SINGLE, [])
+            local exchange (REPARTITION, ROUND_ROBIN, [])
+                local exchange (GATHER, SINGLE, [])
+                    remote exchange (REPARTITION, HASH, [expr_96, expr_97])
+                        final aggregation over (s_state_gid, s_county_gid, groupid)
+                            local exchange (REPARTITION, HASH, [s_state_gid, s_county_gid, groupid])
+                                remote exchange (REPARTITION, HASH, [s_state_gid, s_county_gid, groupid])
+                                    partial aggregation over (s_state_gid, s_county_gid, groupid)
+                                        join (INNER, REPLICATED):
+                                            join (INNER, REPLICATED):
+                                                join (INNER, REPLICATED):
+                                                    dynamic filter (ss_store_sk::EQUAL, ss_sold_date_sk::EQUAL)
+                                                        scan store_sales
+                                                    local exchange (GATHER, SINGLE, [])
+                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                            scan date_dim
+                                                local exchange (GATHER, SINGLE, [])
+                                                    remote exchange (REPLICATE, BROADCAST, [])
+                                                        dynamic filter (s_state::EQUAL)
+                                                            scan store
+                                            local exchange (GATHER, SINGLE, [])
+                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                    single aggregation over (s_state_54)
+                                                        final aggregation over (s_state_54)
+                                                            local exchange (GATHER, SINGLE, [])
+                                                                remote exchange (REPARTITION, HASH, [s_state_54])
+                                                                    intermediate aggregation over (s_state_54)
+                                                                        join (INNER, REPLICATED):
+                                                                            partial aggregation over (ss_store_sk_10)
+                                                                                join (INNER, REPLICATED):
+                                                                                    dynamic filter (ss_store_sk_10::EQUAL, ss_sold_date_sk_26::EQUAL)
+                                                                                        scan store_sales
+                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                                                            scan date_dim
+                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                    scan store

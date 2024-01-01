@@ -1,0 +1,123 @@
+final aggregation over ()
+    local exchange (GATHER, SINGLE, [])
+        remote exchange (GATHER, SINGLE, [])
+            partial aggregation over ()
+                join (INNER, PARTITIONED):
+                    remote exchange (REPARTITION, HASH, [cs_bill_customer_sk])
+                        join (INNER, PARTITIONED):
+                            single aggregation over (ss_item_sk)
+                                final aggregation over (ss_item_sk, d_date_7, gid)
+                                    local exchange (GATHER, SINGLE, [])
+                                        remote exchange (REPARTITION, HASH, [ss_item_sk])
+                                            join (INNER, REPLICATED):
+                                                join (INNER, REPLICATED):
+                                                    partial aggregation over (ss_item_sk, ss_sold_date_sk)
+                                                        dynamic filter (ss_item_sk::EQUAL, ss_item_sk::EQUAL, ss_sold_date_sk::EQUAL)
+                                                            scan store_sales
+                                                    local exchange (GATHER, SINGLE, [])
+                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                            scan date_dim
+                                                local exchange (GATHER, SINGLE, [])
+                                                    remote exchange (REPLICATE, BROADCAST, [])
+                                                        dynamic filter (i_item_sk::EQUAL)
+                                                            scan item
+                            local exchange (GATHER, SINGLE, [])
+                                remote exchange (REPARTITION, HASH, [cs_item_sk])
+                                    join (INNER, REPLICATED):
+                                        dynamic filter (cs_bill_customer_sk::EQUAL, cs_sold_date_sk::EQUAL)
+                                            scan catalog_sales
+                                        local exchange (GATHER, SINGLE, [])
+                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                scan date_dim
+                    single aggregation over (ss_customer_sk_44)
+                        cross join (can skip output duplicates):
+                            final aggregation over (ss_customer_sk_44)
+                                local exchange (GATHER, SINGLE, [])
+                                    join (INNER, PARTITIONED):
+                                        remote exchange (REPARTITION, HASH, [ss_customer_sk_44])
+                                            partial aggregation over (ss_customer_sk_44)
+                                                dynamic filter (ss_customer_sk_44::EQUAL)
+                                                    scan store_sales
+                                        local exchange (GATHER, SINGLE, [])
+                                            remote exchange (REPARTITION, HASH, [c_customer_sk])
+                                                scan customer
+                            local exchange (GATHER, SINGLE, [])
+                                remote exchange (REPLICATE, BROADCAST, [])
+                                    final aggregation over ()
+                                        local exchange (GATHER, SINGLE, [])
+                                            remote exchange (GATHER, SINGLE, [])
+                                                partial aggregation over ()
+                                                    final aggregation over (ss_customer_sk_73)
+                                                        local exchange (GATHER, SINGLE, [])
+                                                            join (INNER, PARTITIONED):
+                                                                remote exchange (REPARTITION, HASH, [ss_customer_sk_73])
+                                                                    partial aggregation over (ss_customer_sk_73)
+                                                                        join (INNER, REPLICATED):
+                                                                            dynamic filter (ss_customer_sk_73::EQUAL, ss_sold_date_sk_93::EQUAL)
+                                                                                scan store_sales
+                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                    scan date_dim
+                                                                local exchange (GATHER, SINGLE, [])
+                                                                    remote exchange (REPARTITION, HASH, [c_customer_sk_97])
+                                                                        scan customer
+            partial aggregation over ()
+                join (INNER, PARTITIONED):
+                    remote exchange (REPARTITION, HASH, [ws_bill_customer_sk])
+                        join (INNER, PARTITIONED):
+                            single aggregation over (ss_item_sk_188)
+                                final aggregation over (ss_item_sk_188, d_date_215, gid_268)
+                                    local exchange (GATHER, SINGLE, [])
+                                        remote exchange (REPARTITION, HASH, [ss_item_sk_188])
+                                            join (INNER, REPLICATED):
+                                                join (INNER, REPLICATED):
+                                                    partial aggregation over (ss_item_sk_188, ss_sold_date_sk_209)
+                                                        dynamic filter (ss_item_sk_188::EQUAL, ss_item_sk_188::EQUAL, ss_sold_date_sk_209::EQUAL)
+                                                            scan store_sales
+                                                    local exchange (GATHER, SINGLE, [])
+                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                            scan date_dim
+                                                local exchange (GATHER, SINGLE, [])
+                                                    remote exchange (REPLICATE, BROADCAST, [])
+                                                        dynamic filter (i_item_sk_243::EQUAL)
+                                                            scan item
+                            local exchange (GATHER, SINGLE, [])
+                                remote exchange (REPARTITION, HASH, [ws_item_sk])
+                                    join (INNER, REPLICATED):
+                                        dynamic filter (ws_bill_customer_sk::EQUAL, ws_sold_date_sk::EQUAL)
+                                            scan web_sales
+                                        local exchange (GATHER, SINGLE, [])
+                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                scan date_dim
+                    single aggregation over (ss_customer_sk_276)
+                        cross join (can skip output duplicates):
+                            final aggregation over (ss_customer_sk_276)
+                                local exchange (GATHER, SINGLE, [])
+                                    join (INNER, PARTITIONED):
+                                        remote exchange (REPARTITION, HASH, [ss_customer_sk_276])
+                                            partial aggregation over (ss_customer_sk_276)
+                                                dynamic filter (ss_customer_sk_276::EQUAL)
+                                                    scan store_sales
+                                        local exchange (GATHER, SINGLE, [])
+                                            remote exchange (REPARTITION, HASH, [c_customer_sk_300])
+                                                scan customer
+                            local exchange (GATHER, SINGLE, [])
+                                remote exchange (REPLICATE, BROADCAST, [])
+                                    final aggregation over ()
+                                        local exchange (GATHER, SINGLE, [])
+                                            remote exchange (GATHER, SINGLE, [])
+                                                partial aggregation over ()
+                                                    final aggregation over (ss_customer_sk_324)
+                                                        local exchange (GATHER, SINGLE, [])
+                                                            join (INNER, PARTITIONED):
+                                                                remote exchange (REPARTITION, HASH, [ss_customer_sk_324])
+                                                                    partial aggregation over (ss_customer_sk_324)
+                                                                        join (INNER, REPLICATED):
+                                                                            dynamic filter (ss_customer_sk_324::EQUAL, ss_sold_date_sk_344::EQUAL)
+                                                                                scan store_sales
+                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                    scan date_dim
+                                                                local exchange (GATHER, SINGLE, [])
+                                                                    remote exchange (REPARTITION, HASH, [c_customer_sk_348])
+                                                                        scan customer

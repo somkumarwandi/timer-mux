@@ -1,0 +1,361 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.sql.query;
+
+import io.trino.testing.MaterializedResult;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
+
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
+public class TestExpressions
+{
+    private final QueryAssertions assertions = new QueryAssertions();
+
+    @AfterAll
+    public void teardown()
+    {
+        assertions.close();
+    }
+
+    @Test
+    public void testBooleanExpressionInCase()
+    {
+        assertThat(assertions.query("VALUES CASE 1 IS NULL WHEN true THEN 10 ELSE 20 END")).matches("VALUES 20");
+        assertThat(assertions.query("VALUES CASE 1 IS NOT NULL WHEN true THEN 10 ELSE 20 END")).matches("VALUES 10");
+        assertThat(assertions.query("VALUES CASE 1 BETWEEN 0 AND 2 WHEN true THEN 10 ELSE 20 END")).matches("VALUES 10");
+        assertThat(assertions.query("VALUES CASE 1 NOT BETWEEN 0 AND 2 WHEN true THEN 10 ELSE 20 END")).matches("VALUES 20");
+        assertThat(assertions.query("VALUES CASE 1 IN (1, 2) WHEN true THEN 10 ELSE 20 END")).matches("VALUES 10");
+        assertThat(assertions.query("VALUES CASE 1 NOT IN (1, 2) WHEN true THEN 10 ELSE 20 END")).matches("VALUES 20");
+        assertThat(assertions.query("VALUES CASE 1 = 1 WHEN true THEN 10 ELSE 20 END")).matches("VALUES 10");
+        assertThat(assertions.query("VALUES CASE 1 = 2 WHEN true THEN 10 ELSE 20 END")).matches("VALUES 20");
+        assertThat(assertions.query("VALUES CASE 1 < 2 WHEN true THEN 10 ELSE 20 END")).matches("VALUES 10");
+        assertThat(assertions.query("VALUES CASE 1 > 2 WHEN true THEN 10 ELSE 20 END")).matches("VALUES 20");
+    }
+
+    @Test
+    public void testContinuousInValuesWithNull()
+    {
+        // UNNEST keeps the operand nonconstant while the IN predicate is optimized.
+        assertThat(assertions.query(
+                """
+                SELECT x, x IN (1, 2, NULL), x NOT IN (1, 2, NULL), x IN (1, 2), x NOT IN (1, 2)
+                FROM UNNEST(ARRAY[NULL, 0, 1, 2, 3]) t(x)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (NULL, NULL, NULL, NULL, NULL),
+                            (0, NULL, NULL, false, true),
+                            (1, true, false, true, false),
+                            (2, true, false, true, false),
+                            (3, NULL, NULL, false, true)
+                        """);
+
+        assertThat(assertions.query("SELECT x FROM UNNEST(ARRAY[NULL, 0, 1, 2, 3]) t(x) WHERE x IN (1, 2, NULL)"))
+                .matches("VALUES 1, 2");
+
+        assertThat(assertions.query("SELECT x FROM UNNEST(ARRAY[NULL, 0, 1, 2, 3]) t(x) WHERE x NOT IN (1, 2, NULL)"))
+                .returnsEmptyResult();
+    }
+
+    @Test
+    public void testContinuousInValuesWithNullOnBoundOperand()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT x, (x + 1) IN (1, 2, NULL), (x + 1) NOT IN (1, 2, NULL)
+                FROM UNNEST(ARRAY[NULL, 0, 1, 2, 3]) t(x)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (NULL, NULL, NULL),
+                            (0, true, false),
+                            (1, true, false),
+                            (2, NULL, NULL),
+                            (3, NULL, NULL)
+                        """);
+    }
+
+    @Test
+    public void testInWithSimpleCaseInValueList()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    x,
+                    1 IN (CASE x WHEN 0 THEN 2 ELSE 3 END, 4),
+                    6 IN (x, CASE x WHEN 0 THEN 2 ELSE 3 END),
+                    5 IN (x + 5, CASE x WHEN 0 THEN 2 ELSE 3 END)
+                FROM UNNEST(ARRAY[NULL, 0, 5]) t(x)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (NULL, false, NULL, NULL),
+                            (0, false, false, true),
+                            (5, false, false, false)
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT
+                    x,
+                    BIGINT '1' IN (CASE x WHEN 0 THEN BIGINT '2' ELSE BIGINT '3' END, BIGINT '4'),
+                    BIGINT '6' IN (x, CASE x WHEN 0 THEN BIGINT '2' ELSE BIGINT '3' END)
+                FROM UNNEST(ARRAY[NULL, BIGINT '0', BIGINT '5']) t(x)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (NULL, false, NULL),
+                            (BIGINT '0', false, false),
+                            (BIGINT '5', false, false)
+                        """);
+    }
+
+    @Test
+    public void testInShortCircuit()
+    {
+        // Because of the failing in-list item 5 / 0, the in-predicate cannot be simplified.
+        // Also, because of the non-deterministic expression `rand()` referenced twice in
+        // the in-predicate (`x + x`), the in-predicate cannot be inlined into Values.
+        // It is instead processed with the use of generated code which applies the short-circuit
+        // logic and finds a match without evaluating the failing item.
+        // According to in-predicate semantics, this query should fail, as all the in-list items
+        // should be successfully evaluated before a check for the match is performed.
+        // However, the execution of in-predicate is optimized for efficiency at the cost of
+        // correctness in this edge case.
+        assertThat(assertions.query("SELECT IF(3 IN (2, 4, 3, 5 / 0), 1e0, x + x) FROM (VALUES rand()) t(x)")).matches("VALUES 1e0");
+
+        // the in-predicate is inlined into Values and evaluated by the ExpressionInterpreter: eager evaluation, failure.
+        assertThat(assertions.query("SELECT 3 IN (2, 4, 3, 5 / 0)"))
+                .failure().hasMessage("Division by zero");
+    }
+
+    @Test
+    public void testInlineNullBind()
+    {
+        // https://github.com/trinodb/trino/issues/3411
+        assertThat(assertions.query("SELECT try(k) FROM (SELECT null) t(k)")).matches("VALUES null");
+    }
+
+    @Test
+    public void testTryOverLetBoundExpression()
+    {
+        // NULLIF and BETWEEN bind a non-trivial operand with a Let so it is evaluated once. Inside
+        // the lambda that TRY desugars to, that binding must not be treated as a captured symbol.
+        assertThat(assertions.query("SELECT try(nullif(trim('harsh'), ''))")).matches("VALUES CAST('harsh' AS varchar(5))");
+        assertThat(assertions.query("SELECT try(nullif(trim('  '), ''))")).matches("VALUES CAST(null AS varchar(2))");
+        assertThat(assertions.query("SELECT try(nullif(trim(x), '')) FROM (VALUES ' abc ', '   ') t(x)")).matches("VALUES CAST('abc' AS varchar(5)), null");
+
+        assertThat(assertions.query("SELECT try(trim(x) BETWEEN 'a' AND 'z') FROM (VALUES ' abc ', ' zzz ') t(x)")).matches("VALUES true, false");
+
+        // the Let-bound operand may itself fail, in which case TRY must swallow the failure
+        assertThat(assertions.query("SELECT try(nullif(x / 0, 1)) FROM (VALUES 1) t(x)")).matches("VALUES cast(null AS integer)");
+    }
+
+    @Test
+    public void testNullableNonDeterministicConditionsInFilter()
+    {
+        // The inner IF is always false or NULL, so these predicates must retain every row.
+        assertThat(assertions.query("SELECT count(*) FROM UNNEST(sequence(1, 1000)) t(x) WHERE IF(IF(random() < 0.5, CAST(NULL AS boolean), false), false, true)"))
+                .matches("VALUES BIGINT '1000'");
+
+        assertThat(assertions.query("SELECT count(*) FROM UNNEST(sequence(1, 1000)) t(x) WHERE CASE WHEN IF(random() < 0.5, CAST(NULL AS boolean), false) THEN false WHEN x < 0 THEN NULL ELSE true END"))
+                .matches("VALUES BIGINT '1000'");
+
+        assertThat(assertions.query("SELECT count(*) FROM UNNEST(sequence(1, 1000)) t(x) WHERE NULLIF(true, IF(random() < 0.5, CAST(NULL AS boolean), false))"))
+                .matches("VALUES BIGINT '1000'");
+    }
+
+    @Test
+    public void testNullableNonDeterministicConditionInProjection()
+    {
+        assertThat(assertions.query("SELECT count_if(IF(IF(random() < 0.5, CAST(NULL AS boolean), false), false, true)) FROM UNNEST(sequence(1, 1000)) t(x)"))
+                .matches("VALUES BIGINT '1000'");
+    }
+
+    @Test
+    public void testNonDeterministicYearInPredicate()
+    {
+        assertThat(assertions.query("SELECT count(*) FROM UNNEST(sequence(1, 1000)) t(x) WHERE year(date_add('year', 2 * CAST(floor(random() * 2) AS integer), DATE '2019-06-01')) IN (2019, 2021)"))
+                .matches("VALUES BIGINT '1000'");
+    }
+
+    @Test
+    public void testNonDeterministicYearIsNotDistinctFromInPredicate()
+    {
+        assertThat(assertions.query("SELECT count(*) BETWEEN 4000 AND 6000 FROM UNNEST(sequence(1, 10000)) t(x) WHERE year(IF(random() < 0.5, NULL, DATE '2019-06-01')) IS NOT DISTINCT FROM 2019"))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testNonDeterministicDateTruncIsNotDistinctFromInPredicate()
+    {
+        assertThat(assertions.query("SELECT count(*) BETWEEN 4000 AND 6000 FROM UNNEST(sequence(1, 10000)) t(x) WHERE date_trunc('year', IF(random() < 0.5, NULL, DATE '2019-06-01')) IS NOT DISTINCT FROM DATE '2019-01-01'"))
+                .matches("VALUES true");
+    }
+
+    @Test
+    public void testNonDeterministicEqualityDisjunction()
+    {
+        // random(0, 5) draws from {0, 1, 2, 3, 4}. Each disjunct draws independently, so a row passes with
+        // probability 1 - 0.8^5 (~6723/10000). If the disjuncts are merged into a single IN predicate, this
+        // would result in an always-true predicate.
+        MaterializedResult result = assertions.execute("SELECT count(*) FROM UNNEST(sequence(1, 10000)) t(x) WHERE random(0, 5) = 0 OR random(0, 5) = 1 OR random(0, 5) = 2 OR random(0, 5) = 3 OR random(0, 5) = 4");
+        assertThat((long) result.getOnlyValue()).isBetween(3000L, 9000L);
+    }
+
+    @Test
+    public void testNonDeterministicInListValues()
+    {
+        // Each row has high chance of passing. If the IN list was de-duplicated, only 20% of rows would pass.
+        // The OR + IN is necessary precondition to trigger NormalizeOrExpressionRewriter.
+        MaterializedResult result = assertions.execute("SELECT count(*) FROM UNNEST(sequence(1, 10000)) t(i) WHERE mod(i, 5) = 7 OR mod(i, 5) IN (random(5), random(5), random(5), random(5), random(5), random(5), random(5), random(5), random(5), random(5), random(5), random(5), random(5))");
+        assertThat((long) result.getOnlyValue()).isBetween(9000L, 9999L);
+    }
+
+    @Test
+    public void testNonDeterministicDisjunctAmongMergedDisjuncts()
+    {
+        // mod(i, 5) is never 7 or 8, so only the non-deterministic disjunct can match, with probability 1/5.
+        // Merging the deterministic disjuncts into an IN predicate must not drop it.
+        MaterializedResult result = assertions.execute("SELECT count(*) FROM UNNEST(sequence(1, 10000)) t(i) WHERE mod(i, 5) = 7 OR mod(i, 5) = 8 OR mod(i, 5) = random(5)");
+        assertThat((long) result.getOnlyValue()).isBetween(1000L, 4000L);
+    }
+
+    @Test
+    public void testNegatedArrayComparisonWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT id, NOT (a < b), NOT (a <= b), NOT (a > b), NOT (a >= b)
+                FROM (VALUES (1, ARRAY[nan()], ARRAY[1e0]), (2, ARRAY[1e0], ARRAY[2e0])) t(id, a, b)
+                """))
+                .matches("VALUES (1, true, true, true, true), (2, false, false, true, true)");
+    }
+
+    @Test
+    public void testNegatedRowComparisonWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT id, NOT (a < b), NOT (a <= b), NOT (a > b), NOT (a >= b)
+                FROM (VALUES (1, ROW(nan()), ROW(1e0)), (2, ROW(1e0), ROW(2e0))) t(id, a, b)
+                """))
+                .matches("VALUES (1, true, true, true, true), (2, false, false, true, true)");
+    }
+
+    @Test
+    public void testFilterOnNegatedComparisonWithNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT id FROM (VALUES (1, ARRAY[nan()], ARRAY[1e0]), (2, ARRAY[1e0], ARRAY[2e0]), (3, ARRAY[2e0], ARRAY[1e0])) t(id, a, b)
+                WHERE NOT (a < b)
+                """))
+                .matches("VALUES 1, 3");
+        assertThat(assertions.query(
+                """
+                SELECT id FROM (VALUES (1, ROW(nan()), ROW(1e0)), (2, ROW(1e0), ROW(2e0)), (3, ROW(2e0), ROW(1e0))) t(id, a, b)
+                WHERE NOT (a < b)
+                """))
+                .matches("VALUES 1, 3");
+        assertThat(assertions.query(
+                """
+                SELECT id FROM (VALUES (1, ROW(nan())), (2, ROW(1e0)), (3, ROW(2e0))) t(id, a)
+                WHERE NOT (a < ROW(1.5e0))
+                """))
+                .matches("VALUES 1, 3");
+    }
+
+    @Test
+    public void testNullableIfConditionInFilter()
+    {
+        assertThat(assertions.query("SELECT x FROM UNNEST(ARRAY[true, false, NULL]) t(x) WHERE IF(x, false, true)"))
+                .matches("VALUES false, CAST(NULL AS boolean)");
+    }
+
+    @Test
+    public void testNestedIfSkipsInnerConditionOnNullOuterCondition()
+    {
+        assertThat(assertions.query("SELECT IF(x > 0 AND 10 / z > 1, 'v') FROM (VALUES (CAST(NULL AS integer), 0)) t(x, z)"))
+                .failure().hasMessage("Division by zero");
+        // 10 / z in the inner condition would fail if evaluated eagerly (e.g. by flattening IF)
+        assertThat(assertions.query("SELECT IF(x > 0, IF(10 / z > 1, 'v')) FROM (VALUES (CAST(NULL AS integer), 0)) t(x, z)"))
+                .matches("VALUES CAST(NULL AS varchar(1))");
+    }
+
+    @Test
+    public void testIsNullOfComparisonWithNestedNull()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    (r = ROW(1, 2)) IS NULL,
+                    (r <> ROW(1, 2)) IS NULL,
+                    (r IN (ROW(1, 2))) IS NULL,
+                    (r = ROW(1, 2)) IS NOT DISTINCT FROM NULL,
+                    (r = ROW(1, 2)) IS NOT NULL,
+                    (a = ARRAY[2]) IS NULL,
+                    (a <> ARRAY[2]) IS NULL,
+                    (a IN (ARRAY[2])) IS NULL,
+                    (a = ARRAY[2]) IS NOT DISTINCT FROM NULL,
+                    (a = ARRAY[2]) IS NOT NULL,
+                    (m = MAP(ARRAY[1], ARRAY[2])) IS NULL,
+                    (m <> MAP(ARRAY[1], ARRAY[2])) IS NULL,
+                    (m IN (MAP(ARRAY[1], ARRAY[2]))) IS NULL,
+                    (m = MAP(ARRAY[1], ARRAY[2])) IS NOT DISTINCT FROM NULL,
+                    (m = MAP(ARRAY[1], ARRAY[2])) IS NOT NULL
+                FROM (VALUES (ROW(1, CAST(NULL AS integer)), ARRAY[CAST(NULL AS integer)], MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]))) t(r, a, m)
+                """))
+                .matches("VALUES (true, true, true, true, false, true, true, true, true, false, true, true, true, true, false)");
+    }
+
+    @Test
+    public void testFilterOnIsNullOfComparisonWithNestedNull()
+    {
+        assertThat(assertions.query("SELECT x FROM (VALUES (1, ROW(1, CAST(NULL AS integer)))) t(x, r) WHERE (r = ROW(1, 2)) IS NULL"))
+                .matches("VALUES 1");
+        assertThat(assertions.query("SELECT x FROM (VALUES (1, ARRAY[CAST(NULL AS integer)])) t(x, a) WHERE (a = ARRAY[2]) IS NULL"))
+                .matches("VALUES 1");
+        assertThat(assertions.query("SELECT x FROM (VALUES (1, MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]))) t(x, m) WHERE (m = MAP(ARRAY[1], ARRAY[2])) IS NULL"))
+                .matches("VALUES 1");
+    }
+
+    @Test
+    public void testCoalesceOfComparisonWithNestedNull()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    coalesce(ROW(x, y) = ROW(1, 2), true),
+                    coalesce(ROW(x, y) IN (ROW(1, 2), ROW(3, 4)), true),
+                    coalesce(ARRAY[x, y] = ARRAY[1, 2], true),
+                    coalesce(ARRAY[x, y] IN (ARRAY[1, 2], ARRAY[3, 4]), true),
+                    coalesce(MAP(ARRAY[x], ARRAY[y]) = MAP(ARRAY[1], ARRAY[2]), true),
+                    coalesce(MAP(ARRAY[x], ARRAY[y]) IN (MAP(ARRAY[1], ARRAY[2]), MAP(ARRAY[3], ARRAY[4])), true)
+                FROM (VALUES (1, CAST(NULL AS integer))) t(x, y)
+                """))
+                .matches("VALUES (true, true, true, true, true, true)");
+    }
+}

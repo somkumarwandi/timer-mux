@@ -1,0 +1,1108 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.sql.gen;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
+import io.trino.FullConnectorSession;
+import io.trino.memory.context.LocalMemoryContext;
+import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.TestingSourcePage;
+import io.trino.operator.WorkProcessor;
+import io.trino.operator.project.PageProcessor;
+import io.trino.operator.project.PageProcessorMetrics;
+import io.trino.operator.project.SelectedPositions;
+import io.trino.spi.Page;
+import io.trino.spi.block.ArrayBlockBuilder;
+import io.trino.spi.block.BitArrayBlock;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.ByteArrayBlock;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.IntArrayBlock;
+import io.trino.spi.block.IntArrayBlockBuilder;
+import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.SourcePage;
+import io.trino.spi.function.FunctionBundle;
+import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SqlNullable;
+import io.trino.spi.function.SqlType;
+import io.trino.spi.function.TypeParameter;
+import io.trino.spi.security.ConnectorIdentity;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.Type;
+import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
+import io.trino.sql.gen.columnar.FilterEvaluator;
+import io.trino.sql.ir.ComparisonOperator;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.In;
+import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Logical;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.Symbol;
+import io.trino.testing.TestingSession;
+import io.trino.type.CharVarcharCoercion;
+import io.trino.type.LikePattern;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.Random;
+import java.util.stream.Stream;
+
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.spi.block.Bitmap.isSet;
+import static io.trino.spi.block.Bitmap.set;
+import static io.trino.spi.block.Bitmap.wordsForBits;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
+import static io.trino.sql.ir.IrExpressions.call;
+import static io.trino.sql.ir.IrExpressions.constantNull;
+import static io.trino.sql.ir.TestingIr.between;
+import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.testing.DataProviders.cartesianProduct;
+import static io.trino.testing.DataProviders.toDataProvider;
+import static io.trino.testing.DataProviders.trueFalse;
+import static io.trino.type.LikePatternType.LIKE_PATTERN;
+import static io.trino.type.UnknownType.UNKNOWN;
+import static java.lang.Double.doubleToLongBits;
+import static java.lang.Math.toIntExact;
+import static org.assertj.core.api.Assertions.assertThat;
+
+public class TestColumnarFilters
+{
+    private static final CharVarcharCoercion CHAR_VARCHAR_COERCION = getCharVarcharCoercion(TEST_SESSION);
+    private static final Random RANDOM = new Random(5376453765L);
+    private static final long CONSTANT = 64992484L;
+    private static final int ROW_NUM_CHANNEL = 0;
+    private static final int DOUBLE_CHANNEL = 1;
+    private static final int INT_CHANNEL_B = 2;
+    private static final int STRING_CHANNEL = 3;
+    private static final int INT_CHANNEL_A = 4;
+    private static final int INT_CHANNEL_C = 5;
+    private static final int ARRAY_CHANNEL = 6;
+    private static final int REAL_CHANNEL = 7;
+    private static final int BOOLEAN_CHANNEL = 8;
+    private static final int UNKNOWN_CHANNEL = 9;
+
+    private static final String COL_ROW_NUM = "$col_" + ROW_NUM_CHANNEL;
+    private static final String COL_DOUBLE = "$col_" + DOUBLE_CHANNEL;
+    private static final String COL_INT_B = "$col_" + INT_CHANNEL_B;
+    private static final String COL_STRING = "$col_" + STRING_CHANNEL;
+    private static final String COL_INT_A = "$col_" + INT_CHANNEL_A;
+    private static final String COL_INT_C = "$col_" + INT_CHANNEL_C;
+    private static final String COL_ARRAY = "$col_" + ARRAY_CHANNEL;
+    private static final String COL_REAL = "$col_" + REAL_CHANNEL;
+    private static final String COL_BOOLEAN = "$col_" + BOOLEAN_CHANNEL;
+    private static final String COL_UNKNOWN = "$col_" + UNKNOWN_CHANNEL;
+
+    private static final Type ARRAY_CHANNEL_TYPE = new ArrayType(INTEGER);
+    private static final Map<Symbol, Integer> LAYOUT = ImmutableMap.<Symbol, Integer>builder()
+            .put(new Symbol(BIGINT, COL_ROW_NUM), ROW_NUM_CHANNEL)
+            .put(new Symbol(DOUBLE, COL_DOUBLE), DOUBLE_CHANNEL)
+            .put(new Symbol(INTEGER, COL_INT_B), INT_CHANNEL_B)
+            .put(new Symbol(VARCHAR, COL_STRING), STRING_CHANNEL)
+            .put(new Symbol(INTEGER, COL_INT_A), INT_CHANNEL_A)
+            .put(new Symbol(INTEGER, COL_INT_C), INT_CHANNEL_C)
+            .put(new Symbol(ARRAY_CHANNEL_TYPE, COL_ARRAY), ARRAY_CHANNEL)
+            .put(new Symbol(REAL, COL_REAL), REAL_CHANNEL)
+            .put(new Symbol(BOOLEAN, COL_BOOLEAN), BOOLEAN_CHANNEL)
+            .put(new Symbol(UNKNOWN, COL_UNKNOWN), UNKNOWN_CHANNEL)
+            .buildOrThrow();
+    private static final FullConnectorSession FULL_CONNECTOR_SESSION = new FullConnectorSession(
+            TestingSession.testSessionBuilder().build(),
+            ConnectorIdentity.ofUser("test"));
+    private static final FunctionBundle FUNCTION_BUNDLE = InternalFunctionBundle.builder()
+            .scalar(NullableReturnFunction.class)
+            .scalar(ConnectorSessionFunction.class)
+            .scalar(InstanceFactoryFunction.class)
+            .scalar(CustomIsDistinctFrom.class)
+            .build();
+    private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution(FUNCTION_BUNDLE);
+    private static final ColumnarFilterCompiler COMPILER = FUNCTION_RESOLUTION.getColumnarFilterCompiler();
+
+    @Test
+    public void testIsDistinctFrom()
+    {
+        List<Page> inputPages = createInputPages(NullsProvider.RANDOM_NULLS, false);
+        // col IS DISTINCT FROM constant
+        Expression isDistinctFromFilter = createNotExpression(comparison(
+                ComparisonOperator.IDENTICAL,
+                new Constant(INTEGER, CONSTANT),
+                new Reference(INTEGER, COL_INT_A)));
+        // IS DISTINCT is not supported in columnar evaluation yet
+        assertThatColumnarFilterEvaluationIsNotSupported(isDistinctFromFilter);
+        verifyFilter(inputPages, isDistinctFromFilter);
+
+        // colA IS DISTINCT FROM colB
+        isDistinctFromFilter = createNotExpression(comparison(
+                ComparisonOperator.IDENTICAL,
+                new Reference(INTEGER, COL_INT_B),
+                new Reference(INTEGER, COL_INT_A)));
+        // IS DISTINCT is not supported in columnar evaluation yet
+        assertThatColumnarFilterEvaluationIsNotSupported(isDistinctFromFilter);
+        verifyFilter(inputPages, isDistinctFromFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testIsNull(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        Expression isNullFilter = new IsNull(new Reference(INTEGER, COL_INT_A));
+        assertThatColumnarFilterEvaluationIsSupported(isNullFilter);
+        verifyFilter(inputPages, isNullFilter);
+
+        Expression isNullUnknownFilter = new IsNull(new Reference(UNKNOWN, COL_UNKNOWN));
+        assertThatColumnarFilterEvaluationIsSupported(isNullUnknownFilter);
+        verifyFilter(inputPages, isNullUnknownFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testNullableReturnFunction(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        // custom_is_null(col, NULL)
+        Expression customNullableReturnFilter = call(
+                FUNCTION_RESOLUTION.functionCallBuilder("custom_is_null")
+                        .addArgument(VARCHAR, new Reference(VARCHAR, "symbol"))
+                        .build()
+                        .function(),
+                new Reference(VARCHAR, COL_STRING));
+        assertThatColumnarFilterEvaluationIsSupported(customNullableReturnFilter);
+        verifyFilter(inputPages, customNullableReturnFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testConnectorSessionFunction(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        // is_user_admin(connectorSession)
+        Expression customConnectorSessionFilter = call(
+                FUNCTION_RESOLUTION.functionCallBuilder("is_user_admin")
+                        .build()
+                        .function());
+        assertThatColumnarFilterEvaluationIsSupported(customConnectorSessionFilter);
+        verifyFilter(inputPages, customConnectorSessionFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testInstanceFactoryFunction(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        // is_answer_to_universe(col)
+        Expression customInstanceFactoryFilter = call(
+                FUNCTION_RESOLUTION.functionCallBuilder("is_answer_to_universe")
+                        .addArgument(INTEGER, new Reference(INTEGER, "symbol"))
+                        .build()
+                        .function(),
+                new Reference(INTEGER, COL_INT_A));
+        assertThatColumnarFilterEvaluationIsSupported(customInstanceFactoryFilter);
+        verifyFilter(inputPages, customInstanceFactoryFilter);
+    }
+
+    @Test
+    public void testBooleanConstant()
+    {
+        List<Page> inputPages = createInputPages(NullsProvider.RANDOM_NULLS, false);
+        // WHERE true
+        Expression trueFilter = new Constant(BOOLEAN, true);
+        assertThatColumnarFilterEvaluationIsSupported(trueFilter);
+        verifyFilter(inputPages, trueFilter);
+
+        // WHERE false
+        Expression falseFilter = new Constant(BOOLEAN, false);
+        assertThatColumnarFilterEvaluationIsSupported(falseFilter);
+        verifyFilter(inputPages, falseFilter);
+
+        // WHERE NULL
+        Expression nullFilter = constantNull(BOOLEAN);
+        assertThatColumnarFilterEvaluationIsSupported(nullFilter);
+        verifyFilter(inputPages, nullFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testBooleanReference(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        Expression reference = new Reference(BOOLEAN, COL_BOOLEAN);
+        assertThatColumnarFilterEvaluationIsSupported(reference);
+        verifyFilter(inputPages, reference);
+
+        Expression notReference = createNotExpression(reference);
+        assertThatColumnarFilterEvaluationIsSupported(notReference);
+        verifyFilter(inputPages, notReference);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testIsNotNull(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        Expression isNotNullFilter = createNotExpression(new IsNull(new Reference(INTEGER, COL_INT_A)));
+        assertThatColumnarFilterEvaluationIsSupported(isNotNullFilter);
+        verifyFilter(inputPages, isNotNullFilter);
+
+        Expression isNotNullUnknownFilter = createNotExpression(new IsNull(new Reference(UNKNOWN, COL_UNKNOWN)));
+        assertThatColumnarFilterEvaluationIsSupported(isNotNullUnknownFilter);
+        verifyFilter(inputPages, isNotNullUnknownFilter);
+    }
+
+    @Test
+    public void testNotEqual()
+    {
+        List<Page> inputPages = createInputPages(NullsProvider.RANDOM_NULLS, false);
+        Expression notEqualFilter = comparison(
+                ComparisonOperator.NOT_EQUAL,
+                new Constant(INTEGER, CONSTANT),
+                new Reference(INTEGER, COL_INT_A));
+        // NOT_EQUAL is not supported in columnar evaluation yet
+        assertThatColumnarFilterEvaluationIsNotSupported(notEqualFilter);
+        verifyFilter(inputPages, notEqualFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testLike(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        Expression likeFilter = call(
+                FUNCTION_RESOLUTION.resolveFunction("$like", fromTypes(VARCHAR, LIKE_PATTERN)),
+                new Reference(VARCHAR, COL_STRING),
+                new Constant(LIKE_PATTERN, LikePattern.compile(Long.toString(CONSTANT), Optional.empty())));
+        assertThatColumnarFilterEvaluationIsSupported(likeFilter);
+        verifyFilter(inputPages, likeFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testComparison(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        for (ComparisonOperator operator : List.of(
+                EQUAL,
+                LESS_THAN,
+                LESS_THAN_OR_EQUAL,
+                GREATER_THAN,
+                GREATER_THAN_OR_EQUAL,
+                IDENTICAL)) {
+            // constant OP col
+            Expression filter = comparison(
+                    operator,
+                    new Constant(INTEGER, CONSTANT),
+                    new Reference(INTEGER, COL_INT_A));
+            assertThatColumnarFilterEvaluationIsSupported(filter);
+            verifyFilter(inputPages, filter);
+
+            // col OP constant
+            filter = comparison(
+                    operator,
+                    new Reference(DOUBLE, COL_DOUBLE),
+                    new Constant(DOUBLE, (double) CONSTANT));
+            assertThatColumnarFilterEvaluationIsSupported(filter);
+            verifyFilter(inputPages, filter);
+
+            // colA OP colB
+            filter = comparison(
+                    operator,
+                    new Reference(INTEGER, COL_INT_C),
+                    new Reference(INTEGER, COL_INT_A));
+            assertThatColumnarFilterEvaluationIsSupported(filter);
+            verifyFilter(inputPages, filter);
+        }
+
+        // colA IS NOT DISTINCT FROM NULL — only IDENTICAL meaningfully compares against NULL
+        Expression identicalNullFilter = comparison(
+                IDENTICAL,
+                constantNull(INTEGER),
+                new Reference(INTEGER, COL_INT_A));
+        assertThatColumnarFilterEvaluationIsNotSupported(identicalNullFilter);
+        verifyFilter(inputPages, identicalNullFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testBetween(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        // col BETWEEN constantA AND constantB
+        Expression betweenFilter = between(
+                new Reference(INTEGER, COL_INT_A),
+                new Constant(INTEGER, CONSTANT - 5),
+                new Constant(INTEGER, CONSTANT + 5));
+        assertThatColumnarFilterEvaluationIsSupported(betweenFilter);
+        verifyFilter(inputPages, betweenFilter);
+
+        // colA BETWEEN colB AND constant
+        betweenFilter = between(new Reference(INTEGER, COL_INT_A),
+                new Reference(INTEGER, COL_INT_B),
+                new Constant(INTEGER, CONSTANT + 5));
+        assertThatColumnarFilterEvaluationIsSupported(betweenFilter);
+        verifyFilter(inputPages, betweenFilter);
+
+        // colA BETWEEN colB AND colC
+        betweenFilter = between(new Reference(INTEGER, COL_INT_A),
+                new Reference(INTEGER, COL_INT_B),
+                new Reference(INTEGER, COL_INT_C));
+        assertThatColumnarFilterEvaluationIsSupported(betweenFilter);
+        verifyFilter(inputPages, betweenFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testOr(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        ResolvedFunction customIsDistinctFrom = FUNCTION_RESOLUTION.functionCallBuilder("custom_is_distinct_from")
+                .addArgument(INTEGER, new Reference(INTEGER, "left"))
+                .addArgument(INTEGER, new Reference(INTEGER, "right"))
+                .build()
+                .function();
+        Expression orFilter = new Logical(
+                Logical.Operator.OR,
+                ImmutableList.of(
+                        call(customIsDistinctFrom, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT - 5)),
+                        call(customIsDistinctFrom, new Reference(INTEGER, COL_INT_C), new Constant(INTEGER, CONSTANT + 5)),
+                        call(customIsDistinctFrom, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, CONSTANT))));
+        assertThatColumnarFilterEvaluationIsSupported(orFilter);
+        verifyFilter(inputPages, orFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testLogicalWithNull(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        Expression range = between(
+                new Reference(INTEGER, COL_INT_A),
+                new Constant(INTEGER, CONSTANT - 5),
+                new Constant(INTEGER, CONSTANT + 5));
+        for (Logical.Operator operator : List.of(Logical.Operator.AND, Logical.Operator.OR)) {
+            Expression filter = new Logical(operator, ImmutableList.of(range, constantNull(BOOLEAN)));
+            assertThatColumnarFilterEvaluationIsSupported(filter);
+            verifyFilter(inputPages, filter);
+
+            Expression notFilter = createNotExpression(filter);
+            assertThatColumnarFilterEvaluationIsNotSupported(notFilter);
+            verifyFilter(inputPages, notFilter);
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testAnd(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        ResolvedFunction customIsDistinctFromIntegers = FUNCTION_RESOLUTION.functionCallBuilder("custom_is_distinct_from")
+                .addArgument(INTEGER, new Reference(INTEGER, "left"))
+                .addArgument(INTEGER, new Reference(INTEGER, "right"))
+                .build()
+                .function();
+        ResolvedFunction customIsDistinctFromVarchars = FUNCTION_RESOLUTION.functionCallBuilder("custom_is_distinct_from")
+                .addArgument(VARCHAR, new Reference(VARCHAR, "left"))
+                .addArgument(VARCHAR, new Reference(VARCHAR, "right"))
+                .build()
+                .function();
+        Expression andFilter = new Logical(
+                Logical.Operator.AND,
+                ImmutableList.of(
+                        call(customIsDistinctFromIntegers, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT - 5)),
+                        call(customIsDistinctFromVarchars, new Reference(VARCHAR, COL_STRING), new Constant(VARCHAR, Slices.utf8Slice(Long.toString(CONSTANT + 5)))),
+                        call(customIsDistinctFromIntegers, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, CONSTANT))));
+        assertThatColumnarFilterEvaluationIsSupported(andFilter);
+        verifyFilter(inputPages, andFilter);
+    }
+
+    @Test
+    public void testAndLazyColumnLoading()
+    {
+        // AND(false_constant, col_b = constant) — col_b should never be loaded
+        // because the first conjunct eliminates all rows
+        String colA = "$col_0";
+        String colB = "$col_1";
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(BIGINT, colA), 0,
+                new Symbol(BIGINT, colB), 1);
+
+        Expression andFilter = new Logical(Logical.Operator.AND, ImmutableList.of(
+                new Constant(BOOLEAN, false),
+                comparison(
+                        EQUAL,
+                        new Reference(BIGINT, colB),
+                        new Constant(BIGINT, CONSTANT))));
+
+        TestingSourcePage testingPage = new TestingSourcePage(
+                100,
+                createLongSequenceBlock(0, 100),
+                createLongSequenceBlock(0, 100));
+        FilterEvaluator filterEvaluator = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, andFilter, layout, COMPILER, true, false).orElseThrow().get();
+        filterEvaluator.evaluate(FULL_CONNECTOR_SESSION, SelectedPositions.positionsRange(0, 100), testingPage);
+
+        // col_b (channel 1) should not have been loaded because the first conjunct returned no positions
+        assertThat(testingPage.wasLoaded(1)).isFalse();
+    }
+
+    @Test
+    public void testOrLazyColumnLoading()
+    {
+        // OR(col_a = col_a, col_b = constant) — col_b should never be loaded
+        // because the first conjunct selects all rows (every non-null value equals itself)
+        String colA = "$col_0";
+        String colB = "$col_1";
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(BIGINT, colA), 0,
+                new Symbol(BIGINT, colB), 1);
+
+        Expression orFilter = new Logical(Logical.Operator.OR, ImmutableList.of(
+                comparison(
+                        EQUAL,
+                        new Reference(BIGINT, colA),
+                        new Reference(BIGINT, colA)),
+                comparison(
+                        EQUAL,
+                        new Reference(BIGINT, colB),
+                        new Constant(BIGINT, CONSTANT))));
+
+        TestingSourcePage testingPage = new TestingSourcePage(
+                100,
+                createLongSequenceBlock(0, 100),
+                createLongSequenceBlock(0, 100));
+        FilterEvaluator filterEvaluator = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, orFilter, layout, COMPILER, true, false).orElseThrow().get();
+        filterEvaluator.evaluate(FULL_CONNECTOR_SESSION, SelectedPositions.positionsRange(0, 100), testingPage);
+
+        // col_b (channel 1) should not have been loaded because the first conjunct selected all rows
+        assertThat(testingPage.wasLoaded(1)).isFalse();
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testIn(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        // INTEGER type with small number of discontinuous constants
+        // Uses switch case
+        List<Expression> valueList = ImmutableList.of(
+                constantNull(INTEGER),
+                new Constant(INTEGER, CONSTANT + 1),
+                new Constant(INTEGER, CONSTANT + 5),
+                new Constant(INTEGER, CONSTANT + 10));
+        Expression inFilter = new In(new Reference(INTEGER, COL_INT_A), valueList);
+        assertThatColumnarFilterEvaluationIsSupported(inFilter);
+        verifyFilter(inputPages, inFilter);
+
+        // INTEGER type with large number of discontinuous constants
+        // Uses LongBitSetFilter
+        valueList = ImmutableList.<Expression>builder()
+                .add(constantNull(INTEGER))
+                .add(new Constant(INTEGER, CONSTANT - 10))
+                .addAll(buildConstantsList(INTEGER, 100))
+                .add(new Constant(INTEGER, CONSTANT + 110))
+                .build();
+        inFilter = new In(new Reference(INTEGER, COL_INT_A), valueList);
+        assertThatColumnarFilterEvaluationIsSupported(inFilter);
+        verifyFilter(inputPages, inFilter);
+
+        // INTEGER type with large number of discontinuous constants from a wide range
+        // Uses LongOpenHashSet
+        valueList = ImmutableList.<Expression>builder()
+                .add(constantNull(INTEGER))
+                .add(new Constant(INTEGER, CONSTANT - 10))
+                .addAll(buildConstantsList(INTEGER, 100))
+                .add(new Constant(INTEGER, CONSTANT + 1073741824))
+                .build();
+        inFilter = new In(new Reference(INTEGER, COL_INT_A), valueList);
+        assertThatColumnarFilterEvaluationIsSupported(inFilter);
+        verifyFilter(inputPages, inFilter);
+
+        // INTEGER type with continuous constants
+        valueList = ImmutableList.<Expression>builder()
+                .add(constantNull(INTEGER))
+                .addAll(buildConstantsList(INTEGER, 100))
+                .build();
+        inFilter = new In(new Reference(INTEGER, COL_INT_A), valueList);
+        assertThatColumnarFilterEvaluationIsSupported(inFilter);
+        verifyFilter(inputPages, inFilter);
+
+        // INTEGER type with only null constant
+        valueList = ImmutableList.of(constantNull(INTEGER));
+        inFilter = new In(new Reference(INTEGER, COL_INT_A), valueList);
+        assertThatColumnarFilterEvaluationIsSupported(inFilter);
+        verifyFilter(inputPages, inFilter);
+
+        // REAL type with large number of discontinuous constants
+        // Uses LongOpenCustomHashSet
+        valueList = ImmutableList.<Expression>builder()
+                .add(constantNull(REAL))
+                .add(new Constant(REAL, CONSTANT - 10))
+                .addAll(buildConstantsList(REAL, 100))
+                .add(new Constant(REAL, CONSTANT + 110))
+                .build();
+        inFilter = new In(new Reference(REAL, COL_REAL), valueList);
+        assertThatColumnarFilterEvaluationIsSupported(inFilter);
+        verifyFilter(inputPages, inFilter);
+
+        // VARCHAR type with small number of constants
+        valueList = ImmutableList.<Expression>builder()
+                .add(constantNull(VARCHAR))
+                .addAll(buildConstantsList(VARCHAR, 3))
+                .build();
+        inFilter = new In(new Reference(VARCHAR, COL_STRING), valueList);
+        assertThatColumnarFilterEvaluationIsSupported(inFilter);
+        verifyFilter(inputPages, inFilter);
+
+        // VARCHAR type with large number of constants
+        valueList = ImmutableList.<Expression>builder()
+                .add(constantNull(VARCHAR))
+                .addAll(buildConstantsList(VARCHAR, 100))
+                .build();
+        inFilter = new In(new Reference(VARCHAR, COL_STRING), valueList);
+        assertThatColumnarFilterEvaluationIsSupported(inFilter);
+        verifyFilter(inputPages, inFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testInStructuralType(NullsProvider nullsProvider)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, false);
+        // Structural type with indeterminate constants and small list
+        List<Expression> valueList = ImmutableList.of(
+                constantNull(ARRAY_CHANNEL_TYPE),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray()),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray(CONSTANT, null)),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray(CONSTANT + 2)),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray(CONSTANT, CONSTANT + 1)));
+        Expression inFilter = new In(new Reference(ARRAY_CHANNEL_TYPE, COL_ARRAY), valueList);
+        // Structural types in "IN" clause are not supported for columnar evaluation yet
+        assertThatColumnarFilterEvaluationIsNotSupported(inFilter);
+        verifyFilter(inputPages, inFilter);
+
+        // Structural type with indeterminate constants and large list
+        valueList = ImmutableList.of(
+                constantNull(ARRAY_CHANNEL_TYPE),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray()),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray(CONSTANT, null)),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray(CONSTANT + 2)),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray(CONSTANT, CONSTANT + 1)),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray(CONSTANT, CONSTANT + 1, CONSTANT + 2)),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray(CONSTANT + 2, null)),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray(CONSTANT - 2, CONSTANT, CONSTANT - 1)),
+                new Constant(ARRAY_CHANNEL_TYPE, createIntArray(CONSTANT, CONSTANT + 1)));
+        inFilter = new In(new Reference(ARRAY_CHANNEL_TYPE, COL_ARRAY), valueList);
+        // Structural types in "IN" clause are not supported for columnar evaluation yet
+        assertThatColumnarFilterEvaluationIsNotSupported(inFilter);
+        verifyFilter(inputPages, inFilter);
+    }
+
+    public enum NullsProvider
+    {
+        NO_NULLS,
+        NO_NULLS_WITH_MAY_HAVE_NULL,
+        ALL_NULLS,
+        RANDOM_NULLS,
+        GROUPED_NULLS;
+
+        Optional<long[]> getValidityWords(int positionCount)
+        {
+            if (this == NO_NULLS) {
+                return Optional.empty();
+            }
+
+            long[] validity = new long[wordsForBits(positionCount)];
+            if (this == NO_NULLS_WITH_MAY_HAVE_NULL) {
+                for (int position = 0; position < positionCount; position++) {
+                    set(validity, 0, position);
+                }
+                return Optional.of(validity);
+            }
+
+            if (this == ALL_NULLS) {
+                return Optional.of(validity);
+            }
+
+            if (this == RANDOM_NULLS) {
+                for (int position = 0; position < positionCount; position++) {
+                    if (!RANDOM.nextBoolean()) {
+                        set(validity, 0, position);
+                    }
+                }
+                return Optional.of(validity);
+            }
+
+            int maxGroupSize = 23;
+            int position = 0;
+            while (position < positionCount) {
+                int remaining = positionCount - position;
+                int groupSize = Math.min(RANDOM.nextInt(maxGroupSize) + 1, remaining);
+                boolean isNull = RANDOM.nextBoolean();
+                if (!isNull) {
+                    for (int index = position; index < position + groupSize; index++) {
+                        set(validity, 0, index);
+                    }
+                }
+                position += groupSize;
+            }
+            return Optional.of(validity);
+        }
+    }
+
+    private static Object[][] inputProviders()
+    {
+        return cartesianProduct(nullsProviders(), trueFalse());
+    }
+
+    private static Object[][] nullsProviders()
+    {
+        return Stream.of(NullsProvider.values()).collect(toDataProvider());
+    }
+
+    private static Expression createNotExpression(Expression expression)
+    {
+        return call(FUNCTION_RESOLUTION.resolveFunction("$not", fromTypes(BOOLEAN)), expression);
+    }
+
+    private static List<Page> processFilter(List<Page> inputPages, boolean columnarEvaluationEnabled, boolean filterReorderingEnabled, Expression filter)
+    {
+        PageProcessor compiledProcessor = FUNCTION_RESOLUTION.getExpressionCompiler().compilePageProcessor(
+                        CHAR_VARCHAR_COERCION,
+                        columnarEvaluationEnabled,
+                        filterReorderingEnabled,
+                        Optional.of(filter),
+                        Optional.empty(),
+                        ImmutableList.of(new Reference(BIGINT, COL_ROW_NUM)),
+                        LAYOUT,
+                        Optional.empty(),
+                        OptionalInt.empty())
+                .apply(DynamicFilter.EMPTY);
+        LocalMemoryContext context = newSimpleAggregatedMemoryContext().newLocalMemoryContext(PageProcessor.class.getSimpleName());
+        ImmutableList.Builder<Page> outputPagesBuilder = ImmutableList.builder();
+        for (Page inputPage : inputPages) {
+            WorkProcessor<Page> workProcessor = compiledProcessor.createWorkProcessor(
+                    FULL_CONNECTOR_SESSION,
+                    context,
+                    new PageProcessorMetrics(),
+                    SourcePage.create(inputPage));
+            if (workProcessor.process() && !workProcessor.isFinished()) {
+                outputPagesBuilder.add(workProcessor.getResult());
+            }
+        }
+        return outputPagesBuilder.build();
+    }
+
+    private static List<Page> createInputPages(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        ImmutableList.Builder<Page> builder = ImmutableList.builder();
+        long rowCount = 0;
+        for (int pageCount = 0; pageCount < 20; pageCount++) {
+            int positionsCount = RANDOM.nextInt(1024, 8192);
+            long finalRowCount = rowCount;
+            builder.add(new Page(
+                    positionsCount,
+                    createRowNumberBlock(finalRowCount, positionsCount),
+                    createDoublesBlock(positionsCount, nullsProvider, dictionaryEncoded),
+                    createIntsBlock(positionsCount, nullsProvider, dictionaryEncoded),
+                    createStringsBlock(positionsCount, nullsProvider, dictionaryEncoded),
+                    createIntsBlock(positionsCount, nullsProvider, dictionaryEncoded),
+                    createIntsBlock(positionsCount, nullsProvider, dictionaryEncoded),
+                    createArraysBlock(positionsCount, nullsProvider),
+                    createIntsBlock(positionsCount, nullsProvider, dictionaryEncoded),
+                    createBooleansBlock(positionsCount, nullsProvider, dictionaryEncoded),
+                    createUnknownBlock(positionsCount, dictionaryEncoded)));
+            rowCount += positionsCount;
+        }
+        return builder.build();
+    }
+
+    private static Block createUnknownBlock(int positionsCount, boolean rle)
+    {
+        if (rle) {
+            return RunLengthEncodedBlock.create(UNKNOWN, null, positionsCount);
+        }
+        return new ByteArrayBlock(positionsCount, Optional.of(new long[wordsForBits(positionsCount)]), new byte[positionsCount]);
+    }
+
+    private static Block createRowNumberBlock(long start, int positionsCount)
+    {
+        long[] values = new long[positionsCount];
+        for (int i = 0; i < positionsCount; i++) {
+            values[i] = start + i;
+        }
+        return new LongArrayBlock(positionsCount, Optional.empty(), values);
+    }
+
+    private static Block createIntsBlock(int positionsCount, NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        if (dictionaryEncoded) {
+            boolean containsNulls = nullsProvider != NullsProvider.NO_NULLS && nullsProvider != NullsProvider.NO_NULLS_WITH_MAY_HAVE_NULL;
+            int nonNullDictionarySize = 20;
+            int dictionarySize = nonNullDictionarySize + (containsNulls ? 1 : 0); // last element in dictionary denotes null
+            int[] dictionaryValues = new int[dictionarySize];
+            for (int i = 0; i < nonNullDictionarySize; i++) {
+                dictionaryValues[i] = toIntExact(CONSTANT - 10 + i);
+            }
+            Optional<long[]> dictionaryValidity = getDictionaryValidity(nullsProvider, dictionarySize);
+            Block dictionary = new IntArrayBlock(dictionarySize, dictionaryValidity, dictionaryValues);
+            return createDictionaryBlock(positionsCount, nullsProvider, dictionary);
+        }
+
+        Optional<long[]> validity = nullsProvider.getValidityWords(positionsCount);
+        assertThat(validity.isEmpty() || validity.get().length == wordsForBits(positionsCount)).isTrue();
+        int[] values = new int[positionsCount];
+        for (int i = 0; i < positionsCount; i++) {
+            if (validity.isEmpty() || isSet(validity.get(), 0, i)) {
+                values[i] = toIntExact(RANDOM.nextLong(CONSTANT - 10, CONSTANT + 10));
+            }
+        }
+        return new IntArrayBlock(positionsCount, validity, values);
+    }
+
+    private static Block createBooleansBlock(int positionsCount, NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        if (dictionaryEncoded) {
+            boolean containsNulls = nullsProvider != NullsProvider.NO_NULLS && nullsProvider != NullsProvider.NO_NULLS_WITH_MAY_HAVE_NULL;
+            int dictionarySize = 2 + (containsNulls ? 1 : 0);
+            Optional<long[]> dictionaryValidity = getDictionaryValidity(nullsProvider, dictionarySize);
+            Block dictionary = new BitArrayBlock(dictionarySize, dictionaryValidity, new long[] {1});
+            return createDictionaryBlock(positionsCount, nullsProvider, dictionary);
+        }
+
+        Optional<long[]> validity = nullsProvider.getValidityWords(positionsCount);
+        long[] values = new long[wordsForBits(positionsCount)];
+        for (int position = 0; position < positionsCount; position++) {
+            if ((validity.isEmpty() || isSet(validity.orElseThrow(), 0, position)) && RANDOM.nextBoolean()) {
+                set(values, 0, position);
+            }
+        }
+        return new BitArrayBlock(positionsCount, validity, values);
+    }
+
+    private static Block createDoublesBlock(int positionsCount, NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        if (dictionaryEncoded) {
+            boolean containsNulls = nullsProvider != NullsProvider.NO_NULLS && nullsProvider != NullsProvider.NO_NULLS_WITH_MAY_HAVE_NULL;
+            int nonNullDictionarySize = 200;
+            int dictionarySize = nonNullDictionarySize + (containsNulls ? 1 : 0); // last element in dictionary denotes null
+            long[] dictionaryValues = new long[dictionarySize];
+            for (int i = 0; i < nonNullDictionarySize; i++) {
+                dictionaryValues[i] = doubleToLongBits(CONSTANT - 100 + i);
+            }
+            Optional<long[]> dictionaryValidity = getDictionaryValidity(nullsProvider, dictionarySize);
+            Block dictionary = new LongArrayBlock(dictionarySize, dictionaryValidity, dictionaryValues);
+            return createDictionaryBlock(positionsCount, nullsProvider, dictionary);
+        }
+
+        Optional<long[]> validity = nullsProvider.getValidityWords(positionsCount);
+        assertThat(validity.isEmpty() || validity.get().length == wordsForBits(positionsCount)).isTrue();
+        long[] values = new long[positionsCount];
+        for (int i = 0; i < positionsCount; i++) {
+            if (validity.isEmpty() || isSet(validity.get(), 0, i)) {
+                values[i] = doubleToLongBits(RANDOM.nextDouble(CONSTANT - 100, CONSTANT + 100));
+            }
+        }
+        return new LongArrayBlock(positionsCount, validity, values);
+    }
+
+    private static Optional<long[]> getDictionaryValidity(NullsProvider nullsProvider, int dictionarySize)
+    {
+        if (nullsProvider == NullsProvider.NO_NULLS) {
+            return Optional.empty();
+        }
+        long[] validity = new long[wordsForBits(dictionarySize)];
+        int validDictionarySize = nullsProvider == NullsProvider.NO_NULLS_WITH_MAY_HAVE_NULL ? dictionarySize : dictionarySize - 1;
+        for (int position = 0; position < validDictionarySize; position++) {
+            set(validity, 0, position);
+        }
+        return Optional.of(validity);
+    }
+
+    private static Block createStringsBlock(int positionsCount, NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        if (dictionaryEncoded) {
+            boolean containsNulls = nullsProvider != NullsProvider.NO_NULLS && nullsProvider != NullsProvider.NO_NULLS_WITH_MAY_HAVE_NULL;
+            int nonNullDictionarySize = 20;
+            int dictionarySize = nonNullDictionarySize + (containsNulls ? 1 : 0); // last element in dictionary denotes null
+            VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, dictionarySize, dictionarySize * 10);
+            for (int i = 0; i < nonNullDictionarySize; i++) {
+                builder.writeEntry(Slices.utf8Slice(Long.toString(CONSTANT - 10 + i)));
+            }
+            if (containsNulls) {
+                builder.appendNull();
+            }
+            return createDictionaryBlock(positionsCount, nullsProvider, builder.build());
+        }
+
+        Optional<long[]> validity = nullsProvider.getValidityWords(positionsCount);
+        assertThat(validity.isEmpty() || validity.get().length == wordsForBits(positionsCount)).isTrue();
+        VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, positionsCount, positionsCount * 10);
+        for (int i = 0; i < positionsCount; i++) {
+            if (validity.isPresent() && !isSet(validity.get(), 0, i)) {
+                builder.appendNull();
+            }
+            else {
+                builder.writeEntry(Slices.utf8Slice(Long.toString(RANDOM.nextLong(CONSTANT - 10, CONSTANT + 10))));
+            }
+        }
+        return builder.build();
+    }
+
+    private static Block createArraysBlock(int positionsCount, NullsProvider nullsProvider)
+    {
+        ArrayBlockBuilder builder = new ArrayBlockBuilder(INTEGER, null, positionsCount);
+        Optional<long[]> validity = nullsProvider.getValidityWords(positionsCount);
+        assertThat(validity.isEmpty() || validity.get().length == wordsForBits(positionsCount)).isTrue();
+        for (int position = 0; position < positionsCount; position++) {
+            if (validity.isPresent() && !isSet(validity.get(), 0, position)) {
+                builder.appendNull();
+            }
+            else {
+                builder.buildEntry(elementBuilder -> {
+                    int valuesCount = RANDOM.nextInt(4);
+                    for (int i = 0; i < valuesCount; i++) {
+                        INTEGER.writeInt(elementBuilder, toIntExact(CONSTANT + i));
+                    }
+                    // Add a NULL value in the array 10% of the time
+                    if (RANDOM.nextInt(100) < 10) {
+                        elementBuilder.appendNull();
+                    }
+                });
+            }
+        }
+        return builder.build();
+    }
+
+    private static Block createDictionaryBlock(int positionsCount, NullsProvider nullsProvider, Block dictionary)
+    {
+        Optional<long[]> validity = nullsProvider.getValidityWords(positionsCount);
+        assertThat(validity.isEmpty() || validity.get().length == wordsForBits(positionsCount)).isTrue();
+        boolean containsNulls = nullsProvider != NullsProvider.NO_NULLS && nullsProvider != NullsProvider.NO_NULLS_WITH_MAY_HAVE_NULL;
+        int dictionarySize = dictionary.getPositionCount();
+        int nonNullDictionarySize = dictionarySize - (containsNulls ? 1 : 0);
+        int[] ids = new int[positionsCount];
+        for (int i = 0; i < positionsCount; i++) {
+            if (validity.isPresent() && !isSet(validity.get(), 0, i)) {
+                ids[i] = dictionarySize - 1;
+            }
+            else {
+                ids[i] = RANDOM.nextInt(nonNullDictionarySize);
+            }
+        }
+        return DictionaryBlock.create(positionsCount, dictionary, ids);
+    }
+
+    private static List<Expression> buildConstantsList(Type type, int size)
+    {
+        ImmutableList.Builder<Expression> builder = ImmutableList.builder();
+        for (long i = 0; i < size; i++) {
+            if (type == INTEGER) {
+                builder.add(new Constant(type, CONSTANT + i));
+            }
+            else if (type == REAL) {
+                builder.add(new Constant(type, CONSTANT + i));
+            }
+            else if (type == VARCHAR) {
+                builder.add(new Constant(type, Slices.utf8Slice(Long.toString(RANDOM.nextLong(CONSTANT + i)))));
+            }
+            else {
+                throw new UnsupportedOperationException();
+            }
+        }
+        return builder.build();
+    }
+
+    private static Block createIntArray(Long... values)
+    {
+        IntArrayBlockBuilder builder = new IntArrayBlockBuilder(null, values.length);
+        for (Long value : values) {
+            if (value == null) {
+                builder.appendNull();
+            }
+            else {
+                INTEGER.writeInt(builder, toIntExact(value));
+            }
+        }
+        return builder.build();
+    }
+
+    private static void verifyFilter(List<Page> inputPages, Expression filter)
+    {
+        // Tests the ColumnarFilter#filterPositionsRange implementation
+        verifyFilterInternal(inputPages, filter);
+
+        // Tests the ColumnarFilter#filterPositionsList implementation
+        ResolvedFunction customIsDistinctFrom = FUNCTION_RESOLUTION.functionCallBuilder("custom_is_distinct_from")
+                .addArgument(INTEGER, new Reference(INTEGER, "left"))
+                .addArgument(INTEGER, new Reference(INTEGER, "right"))
+                .build()
+                .function();
+        Expression andFilter = new Logical(
+                Logical.Operator.AND,
+                ImmutableList.of(
+                        call(customIsDistinctFrom, new Constant(INTEGER, CONSTANT + 3), new Reference(INTEGER, COL_INT_A)),
+                        filter));
+        // Adding an IS DISTINCT FROM filter first creates a list of filtered positions as input to
+        // the filter implementation being tested while also keeping NULLs as input
+        verifyFilterInternal(inputPages, andFilter);
+    }
+
+    private static void verifyFilterInternal(List<Page> inputPages, Expression filter)
+    {
+        List<Page> outputPagesExpected = processFilter(inputPages, false, false, filter);
+        // Without filter reordering
+        List<Page> outputPagesActual = processFilter(inputPages, true, false, filter);
+        assertThat(outputPagesExpected).hasSize(outputPagesActual.size());
+
+        for (int pageCount = 0; pageCount < outputPagesActual.size(); pageCount++) {
+            assertPageEquals(ImmutableList.of(BIGINT), outputPagesActual.get(pageCount), outputPagesExpected.get(pageCount));
+        }
+
+        // With filter reordering
+        outputPagesActual = processFilter(inputPages, true, true, filter);
+        assertThat(outputPagesExpected).hasSize(outputPagesActual.size());
+
+        for (int pageCount = 0; pageCount < outputPagesActual.size(); pageCount++) {
+            assertPageEquals(ImmutableList.of(BIGINT), outputPagesActual.get(pageCount), outputPagesExpected.get(pageCount));
+        }
+    }
+
+    private static void assertPageEquals(List<Type> types, Page actual, Page expected)
+    {
+        assertThat(actual.getChannelCount()).isEqualTo(expected.getChannelCount());
+        assertThat(actual.getPositionCount()).isEqualTo(expected.getPositionCount());
+        assertThat(types).hasSize(actual.getChannelCount());
+
+        for (int channel = 0; channel < types.size(); channel++) {
+            assertBlockEquals(types.get(channel), actual.getBlock(channel), expected.getBlock(channel));
+        }
+    }
+
+    private static void assertThatColumnarFilterEvaluationIsSupported(Expression filterExpression)
+    {
+        assertThat(createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, filterExpression, LAYOUT, COMPILER, true, false)).isPresent();
+    }
+
+    private static void assertThatColumnarFilterEvaluationIsNotSupported(Expression filterExpression)
+    {
+        assertThat(createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, filterExpression, LAYOUT, COMPILER, true, false)).isEmpty();
+    }
+
+    @ScalarFunction("custom_is_distinct_from")
+    public static final class CustomIsDistinctFrom
+    {
+        private CustomIsDistinctFrom() {}
+
+        @TypeParameter("T")
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean isDistinctFromLong(@SqlNullable @SqlType("T") Long left, @SqlNullable @SqlType("T") Long right)
+        {
+            if (left == null && right == null) {
+                return false;
+            }
+            if (left == null || right == null) {
+                return true;
+            }
+            return left.equals(right);
+        }
+
+        @TypeParameter("T")
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean isDistinctFromSlice(@SqlNullable @SqlType("T") Slice left, @SqlNullable @SqlType("T") Slice right)
+        {
+            if (left == null && right == null) {
+                return false;
+            }
+            if (left == null || right == null) {
+                return true;
+            }
+            return left.equals(right);
+        }
+    }
+
+    @ScalarFunction("custom_is_null")
+    public static final class NullableReturnFunction
+    {
+        private NullableReturnFunction() {}
+
+        @LiteralParameters("x")
+        @SqlType(StandardTypes.BOOLEAN)
+        @SqlNullable
+        public static Boolean customIsNullVarchar(@SqlNullable @SqlType("varchar(x)") Slice slice)
+        {
+            return slice == null ? null : false;
+        }
+    }
+
+    @ScalarFunction("is_user_admin")
+    public static final class ConnectorSessionFunction
+    {
+        private ConnectorSessionFunction() {}
+
+        @LiteralParameters("x")
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean isUserAdmin(ConnectorSession session)
+        {
+            return "admin".equals(session.getUser());
+        }
+    }
+
+    @ScalarFunction("is_answer_to_universe")
+    public static final class InstanceFactoryFunction
+    {
+        private final long precomputed;
+
+        public InstanceFactoryFunction()
+        {
+            this.precomputed = Long.parseLong("42");
+        }
+
+        @SqlType(StandardTypes.BOOLEAN)
+        public boolean isAnswerToUniverse(@SqlType(StandardTypes.INTEGER) long value)
+        {
+            return precomputed == value;
+        }
+    }
+}
