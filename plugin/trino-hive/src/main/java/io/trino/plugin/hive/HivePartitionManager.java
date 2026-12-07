@@ -17,6 +17,7 @@ import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import com.google.inject.Inject;
 import io.trino.metastore.HivePartition;
 import io.trino.plugin.hive.metastore.SemiTransactionalHiveMetastore;
@@ -192,10 +193,15 @@ public class HivePartitionManager
                 handle.getDataColumns(),
                 partitionNames,
                 partitionList,
-                partitions.getCompactEffectivePredicate(),
+                // Keep the constraints applied earlier, otherwise applying two constraints in turn never converges.
+                // Intersect with the earlier predicate again after compacting, since compacting alone could widen it.
+                partitions.getCompactEffectivePredicate()
+                        .intersect(handle.getCompactEffectivePredicate())
+                        .simplify(domainCompactionThreshold)
+                        .intersect(handle.getCompactEffectivePredicate()),
                 enforcedConstraint,
                 partitions.getTablePartitioning(),
-                partitions.getBucketFilter(),
+                intersect(partitions.getBucketFilter(), handle.getBucketFilter()),
                 handle.getAnalyzePartitionValues(),
                 ImmutableSet.<HiveColumnHandle>builder()
                         .addAll(handle.getConstraintColumns())
@@ -208,6 +214,17 @@ public class HivePartitionManager
                 handle.getTransaction(),
                 handle.isRecordScannedFiles(),
                 handle.getMaxScannedFileSize());
+    }
+
+    private static Optional<HiveBucketFilter> intersect(Optional<HiveBucketFilter> first, Optional<HiveBucketFilter> second)
+    {
+        if (first.isEmpty()) {
+            return second;
+        }
+        if (second.isEmpty()) {
+            return first;
+        }
+        return Optional.of(new HiveBucketFilter(Sets.intersection(first.get().bucketsToKeep(), second.get().bucketsToKeep()).immutableCopy()));
     }
 
     public Iterator<HivePartition> getPartitions(SemiTransactionalHiveMetastore metastore, HiveTableHandle table, ConnectorSession session)
